@@ -35,7 +35,8 @@ NIFTY50 = {
 
 # Approximate Nifty 50 weights (%). Update from NSE's monthly index factsheet.
 HEAVY = {"HDFCBANK": 12.9, "ICICIBANK": 9.0, "RELIANCE": 8.1, "INFY": 4.9,
-         "BHARTIARTL": 4.7, "LT": 4.0, "ITC": 3.5, "TCS": 3.4}
+         "BHARTIARTL": 4.7, "LT": 4.0, "ITC": 3.5, "TCS": 3.4,
+         "AXISBANK": 3.0, "SBIN": 2.9}
 
 st.markdown("""
 <style>
@@ -69,7 +70,7 @@ def gate():
     st.stop()
 
 
-#gate()
+gate()
 
 
 # ---------------------------------------------------------------- token management
@@ -386,7 +387,7 @@ def desk():
         st.warning(f"Breadth: {e}")
 
     # Heavyweights
-    st.subheader("Top 8 heavyweights")
+    st.subheader("Top 10 heavyweights")
     try:
         q = (quotes().get("data") or {}).get("NSE_EQ", {})
         rows, wsum, wmove = [], 0.0, 0.0
@@ -475,21 +476,24 @@ def desk():
         for s in sel:
             e = oc[keymap[s]]
             ce, pe = e.get("ce") or {}, e.get("pe") or {}
-            r = (s, ce.get("oi") or 0, (ce.get("oi") or 0) - (ce.get("previous_oi") or 0),
-                 pe.get("oi") or 0, (pe.get("oi") or 0) - (pe.get("previous_oi") or 0))
+            cpv, ppv = ce.get("previous_oi") or 0, pe.get("previous_oi") or 0
+            r = (s, ce.get("oi") or 0, (ce.get("oi") or 0) - cpv,
+                 pe.get("oi") or 0, (pe.get("oi") or 0) - ppv, cpv, ppv)
             rows.append(r)
             mx = max(mx, r[1], r[3])
             sc += r[1]
             sp += r[3]
         html = ["<table class='oc'><tr><th>Call OI</th><th>Chg</th><th style='text-align:center'>Strike</th><th>Chg</th><th>Put OI</th></tr>"]
-        for s, co, cc, po, pc_ in rows:
+        for s, co, cc, po, pc_, cpv, ppv in rows:
             cp, pp = co / mx * 100, po / mx * 100
+            cpct = f"{cc / cpv * 100:+.1f}%" if cpv else "–"
+            ppct = f"{pc_ / ppv * 100:+.1f}%" if ppv else "–"
             html.append(
                 f"<tr class='{'atm' if s == strikes[ci] else ''}'>"
                 f"<td style='background:linear-gradient(to left,rgba(224,82,79,.28) {cp:.0f}%,transparent {cp:.0f}%)'>{lakh(co)}</td>"
-                f"<td class='{cls(cc)}'>{'+' if cc > 0 else ''}{lakh(cc)}</td>"
+                f"<td class='{cls(cc)}'>{'+' if cc > 0 else ''}{lakh(cc)}<br><small>{cpct}</small></td>"
                 f"<td class='k'>{int(s)}</td>"
-                f"<td class='{cls(pc_)}'>{'+' if pc_ > 0 else ''}{lakh(pc_)}</td>"
+                f"<td class='{cls(pc_)}'>{'+' if pc_ > 0 else ''}{lakh(pc_)}<br><small>{ppct}</small></td>"
                 f"<td style='background:linear-gradient(to right,rgba(26,165,106,.28) {pp:.0f}%,transparent {pp:.0f}%)'>{lakh(po)}</td></tr>")
         html.append("</table>")
         st.markdown("".join(html), unsafe_allow_html=True)
