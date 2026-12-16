@@ -319,15 +319,300 @@ def cls(n):
     return "up" if n > 0 else "dn" if n < 0 else ""
 
 
+# ---------------------------------------------------------------- signal engine
+IST = timezone(timedelta(hours=5, minutes=30))
+
+PARAMS = {
+    "OI_PCT_MIN": 100.0,         # opposite-side OI increase vs previous day, %
+    "MAX_SELL_QTY": 50000,       # contract's total pending sell quantity must be below this
+    "BREADTH_READINGS": 3,       # rising/falling readings of the top-10 weighted move
+    "GROUP_CANDLES": 6,          # 5-min candles per group
+    "TREND_CANDLE_INDEX": 2,     # 0 = 09:15 candle, 2 = 09:25 candle
+    "CONFIRM_CANDLE_INDEX": 3,   # 3 = 09:30 candle (closes 09:35)
+    "PIVOT_CANDLES": 3,          # today's pivot from 09:15-09:30
+    "LAST_GROUP_END": "14:45",
+    "ITM_STEPS": [1, 2, 3],      # ITM strikes tried, in this order
+    "OI_STRIKES_EACH_SIDE": 5,
+    "EVAL_WINDOW_MIN": 5,        # evaluate only this soon after the confirm candle closes
+    "SL_POINTS": 20.0,
+    "TARGET_POINTS": 40.0,
+    "LOTS": 1,
+}
+LOT_SIZE = {"NIFTY": 65, "BANKNIFTY": 30, "SENSEX": 20, "FINNIFTY": 60, "MIDCPNIFTY": 120}  # verify with Dhan
+
+
+@st.cache_resource
+def _book():
+    # Shared by all sessions; cleared when the app restarts
+    return {"done": {}, "log": [], "open": None, "breadth": {}, "lock": threading.Lock()}
+
+
+def log(msg):
+    _book()["log"].append(f"{datetime.now(IST):%d %b %H:%M:%S}  {msg}")
+    del _book()["log"][:-200]
+
+
+def at(now, hhmm):
+    h, m = map(int, hhmm.split(":"))
+    return now.replace(hour=h, minute=m, second=0, microsecond=0)
+
+
+def groups(now, p):
+    t, out = at(now, "09:15"), []
+    step = timedelta(minutes=5 * p["GROUP_CANDLES"])
+    while t + step <= at(now, p["LAST_GROUP_END"]):
+        out.append(t)
+        t += step
+    return out
+
+
+def ema(values, n):
+    k, e = 2 / (n + 1), values[0]
+    for v in values[1:]:
+        e = v * k + e * (1 - k)
+    return e
+
+
+def today_pivot(cs, now, p):
+    first = [x for x in cs if x["t"].date() == now.date()
+             and at(now, "09:15") <= x["t"] < at(now, "09:15") + timedelta(minutes=5 * p["PIVOT_CANDLES"])]
+    if len(first) < p["PIVOT_CANDLES"]:
+        return None
+    return pivots(max(x["h"] for x in first), min(x["l"] for x in first), first[-1]["c"])
+
+
+def breadth_readings(start, p):
+    """Top-10 weighted % move at the close of the last BREADTH_READINGS candles up to the trend candle."""
+    key = (start, p["TREND_CANDLE_INDEX"], p["BREADTH_READINGS"])
+    if key in _book()["breadth"]:
+        return _book()["breadth"][key]
+    q = (quotes().get("data") or {}).get("NSE_EQ", {})
+    last = p["TREND_CANDLE_INDEX"]
+    stamps = [start + timedelta(minutes=5 * i) for i in range(last - p["BREADTH_READINGS"] + 1, last + 1)]
+    sums, wsum = [0.0] * len(stamps), 0.0
+    day = start.strftime("%Y-%m-%d")
+    for sym, w in HEAVY.items():
+        sid = NIFTY50[sym]
+        pc = ((q.get(str(sid)) or {}).get("ohlc") or {}).get("close")
+        j = api("/charts/intraday", {"securityId": str(sid), "exchangeSegment": "NSE_EQ", "instrument": "EQUITY",
+                                     "interval": "5", "oi": False,
+                                     "fromDate": day + " 09:15:00", "toDate": day + " 15:30:00"})
+        closes = {int(t): c for t, c in zip(j.get("timestamp") or [], j.get("close") or [])}
+        vals = [closes.get(int(s.timestamp())) for s in stamps]
+        if pc and None not in vals:
+            wsum += w
+            sums = [a + w * (v - pc) / pc * 100 for a, v in zip(sums, vals)]
+        time.sleep(0.25)
+    if wsum < 0.8 * sum(HEAVY.values()):
+        raise RuntimeError("Too few heavyweight candles returned")
+    out = [s / wsum for s in sums]
+    _book()["breadth"][key] = out
+    return out
+
+
+def chain_view(und, expiry, p):
+    d = chain(und, expiry).get("data", {})
+    oc, spot = d.get("oc", {}), float(d.get("last_price") or 0)
+    keys = {float(k): k for k in oc}
+    ss = sorted(keys)
+    if not ss:
+        raise RuntimeError("No option chain returned")
+    atm = min(range(len(ss)), key=lambda i: abs(ss[i] - spot))
+    n = p["OI_STRIKES_EACH_SIDE"]
+    pct = {}
+    for side in ("ce", "pe"):
+        legs = [oc[keys[s]].get(side) or {} for s in ss[max(0, atm - n): atm + n + 1]]
+        prev = sum(x.get("previous_oi") or 0 for x in legs)
+        pct[side] = (sum(x.get("oi") or 0 for x in legs) - prev) / prev * 100 if prev else 0.0
+    return oc, keys, ss, atm, pct
+
+
+def pick_contract(und, expiry, side, p):
+    """First ITM strike whose total sell quantity is under the limit. CE goes below ATM, PE above."""
+    oc, keys, ss, atm, _ = chain_view(und, expiry, p)
+    seg = "BSE_FNO" if und == "SENSEX" else "NSE_FNO"
+    cands = []
+    for step in p["ITM_STEPS"]:
+        i = atm - step if side == "CE" else atm + step
+        if 0 <= i < len(ss):
+            leg = oc[keys[ss[i]]].get(side.lower()) or {}
+            if leg.get("security_id"):
+                cands.append((ss[i], int(leg["security_id"])))
+    if not cands:
+        raise RuntimeError("Option chain has no security IDs for the ITM strikes")
+    q = (api("/marketfeed/quote", {seg: [c[1] for c in cands]}).get("data") or {}).get(seg, {})
+    checked = []
+    for strike, sid in cands:
+        x = q.get(str(sid)) or {}
+        sell, ltp = x.get("sell_quantity"), x.get("last_price")
+        ok = sell is not None and ltp and sell < p["MAX_SELL_QTY"]
+        checked.append(f"{int(strike)} {side} sell {lakh(sell or 0)} {'✅' if ok else '❌'}")
+        if ok:
+            return {"strike": int(strike), "side": side, "sid": sid, "seg": seg, "ltp": ltp}, checked
+    return None, checked
+
+
+def check(cs, start, lv, und, expiry, p):
+    """Returns (verdict, {CE: [(label, passed, detail)], PE: [...]}) or None if candles are missing."""
+    by_t = {x["t"]: x for x in cs}
+    need = [start + timedelta(minutes=5 * i) for i in (0, p["TREND_CANDLE_INDEX"], p["CONFIRM_CANDLE_INDEX"])]
+    if any(t not in by_t for t in need):
+        return None
+    first, trend, conf = (by_t[t] for t in need)
+    closes = [x["c"] for x in cs if x["t"] <= conf["t"]]
+    e9, e21, P = ema(closes, 9), ema(closes, 21), lv["Pivot"]
+    br = breadth_readings(start, p)
+    pct = chain_view(und, expiry, p)[4]
+    res = {}
+    for side, s, opp in (("CE", 1, "pe"), ("PE", -1, "ce")):
+        word = "above" if s > 0 else "below"
+        moving = all(s * (b - a) > 0 for a, b in zip(br, br[1:]))
+        res[side] = [
+            (f"{trend['t']:%H:%M} close {word} {first['t']:%H:%M}", s * (trend["c"] - first["c"]) > 0, f"{trend['c']:,.1f} / {first['c']:,.1f}"),
+            (f"{trend['t']:%H:%M} close {word} pivot", s * (trend["c"] - P) > 0, f"P {P:,.1f}"),
+            ("Top-10 " + ("rising" if s > 0 else "falling"), moving, " → ".join(f"{v:+.2f}" for v in br)),
+            (f"{opp.upper()} OI up over {p['OI_PCT_MIN']:.0f}%", pct[opp] > p["OI_PCT_MIN"], f"{pct[opp]:+.0f}%"),
+            (f"{conf['t']:%H:%M} close {word} {first['t']:%H:%M}", s * (conf["c"] - first["c"]) > 0, f"{conf['c']:,.1f}"),
+            (f"{conf['t']:%H:%M} close {word} EMA 9/21", s * (conf["c"] - e9) > 0 and s * (conf["c"] - e21) > 0, f"{e9:,.1f} / {e21:,.1f}"),
+            (f"{conf['t']:%H:%M} close {word} pivot", s * (conf["c"] - P) > 0, f"{conf['c']:,.1f}"),
+        ]
+    verdict = next((k for k, v in res.items() if all(ok for _, ok, _ in v)), "SIDEWAYS")
+    return verdict, res
+
+
+def open_positions():
+    pos = api("/positions")
+    return [x for x in (pos if isinstance(pos, list) else [])
+            if x.get("netQty") and "FNO" in str(x.get("exchangeSegment"))]
+
+
+def watch_open():
+    o = _book()["open"]
+    if not o:
+        return
+    q = (api("/marketfeed/quote", {o["seg"]: [o["sid"]]}).get("data") or {}).get(o["seg"], {})
+    ltp = (q.get(str(o["sid"])) or {}).get("last_price")
+    o["now"] = ltp or o.get("now")
+    hit = ltp and ("Target" if ltp >= o["target"] else "SL" if ltp <= o["sl"] else "")
+    if hit:
+        log(f"{o['name']}: {hit} hit at {ltp:.2f}. New groups allowed.")
+        _book()["open"] = None
+
+
+def signal_panel(und, expiry, p):
+    now = datetime.now(IST)
+    book = _book()
+    cs, err = candles5(UNDS[und], now.strftime("%Y-%m-%d"))
+    if err:
+        st.warning(f"Candles: {err}")
+    lv = today_pivot(cs, now, p)
+    try:
+        held = open_positions()
+        watch_open()
+    except Exception as e:
+        st.warning(f"Positions unknown, signals paused: {e}")
+        held = None
+
+    with book["lock"]:
+        for start in groups(now, p):
+            key = (now.date(), und, start)
+            ready = start + timedelta(minutes=5 * (p["CONFIRM_CANDLE_INDEX"] + 1))
+            if key in book["done"] or now < ready:
+                continue
+            name = f"{und} {start:%H:%M}"
+            if now > ready + timedelta(minutes=p["EVAL_WINDOW_MIN"]):
+                book["done"][key] = ("MISSED", None)
+                log(f"{name}: not checked (page was not running at {ready:%H:%M})")
+            elif held is None or not lv or not expiry:
+                continue
+            elif held or book["open"]:
+                book["done"][key] = ("BLOCKED", None)
+                log(f"{name}: skipped, a position is open")
+            else:
+                try:
+                    out = check(cs, start, lv, und, expiry, p)
+                    if not out:
+                        continue
+                    verdict, res = out
+                    if verdict != "SIDEWAYS":
+                        c, checked = pick_contract(und, expiry, verdict, p)
+                        log(f"{name}: " + " · ".join(checked))
+                        if c:
+                            e = c["ltp"]
+                            book["open"] = dict(c, name=f"{und} {c['strike']} {c['side']}", expiry=expiry, entry=e,
+                                                target=e + p["TARGET_POINTS"], sl=max(0.05, e - p["SL_POINTS"]),
+                                                qty=p["LOTS"] * LOT_SIZE[und], now=e)
+                        else:
+                            verdict += " (no contract)"
+                    book["done"][key] = (verdict, res)
+                    for side, rows in res.items():
+                        log(f"{name} {side}: " + " ".join(f"C{i}{'✅' if ok else '❌'}" for i, (_, ok, _) in enumerate(rows, 1)))
+                    log(f"{name}: {verdict}")
+                except Exception as e:
+                    st.warning(f"{name}: {e} (retrying)")
+
+    # Status card
+    o = book["open"]
+    today = [(k[2], v) for k, v in book["done"].items() if k[0] == now.date() and k[1] == und]
+    upcoming = [g + timedelta(minutes=5 * (p["CONFIRM_CANDLE_INDEX"] + 1)) for g in groups(now, p)]
+    nxt = next((t for t in upcoming if t > now), None)
+    if o:
+        head, colour = f"{o['side']} signal · {o['name']}", "#12805a" if o["side"] == "CE" else "#b83b38"
+        sub = f"Entry {o['entry']:.2f} · Target {o['target']:.2f} · SL {o['sl']:.2f} · Now {o['now']:.2f}"
+    elif held:
+        head, colour, sub = "Position open", "#8a6100", "New groups are paused until it closes"
+    else:
+        head, colour = ("Watching" if nxt else "Done for today"), "#33415c"
+        sub = f"Next check {nxt:%H:%M}" if nxt else "No checks after the last group"
+    st.markdown(f"<div style='background:{colour};color:#fff;border-radius:12px;padding:14px'>"
+                f"<b style='font-size:20px'>{head}</b><br>{sub}</div>", unsafe_allow_html=True)
+    if o:
+        st.caption("Order ticket: paste into Claude with the Dhan connector")
+        st.code(f"Place a Dhan super order: BUY {o['qty']} {o['name']} expiry {o['expiry']} "
+                f"(securityId {o['sid']}, {o['seg']}), INTRADAY, LIMIT {o['entry']:.2f}, "
+                f"target {o['target']:.2f}, stop loss {o['sl']:.2f}. Check for open positions first.", language=None)
+        if st.button("I did not take this trade / clear", use_container_width=True):
+            log(f"{o['name']}: cleared by hand")
+            book["open"] = None
+            st.rerun()
+
+    # Latest checklist
+    checked = sorted((g, v) for g, v in today if v[1])
+    if checked:
+        g, (verdict, res) = checked[-1]
+        st.markdown(f"**{g:%H:%M} group: {verdict}**")
+        rows = "".join(
+            f"<tr><td style='text-align:left;white-space:normal'>{ce[0].replace(' above ', ' above/below ').replace('rising', 'trend').replace('PE OI', 'Opposite OI')}"
+            f"<br><small>CE {ce[2]} · PE {pe[2]}</small></td><td>{'✅' if ce[1] else '❌'}</td><td>{'✅' if pe[1] else '❌'}</td></tr>"
+            for ce, pe in zip(res["CE"], res["PE"]))
+        st.markdown(f"<table class='oc'><tr><th style='text-align:left'>Condition</th><th>CE</th><th>PE</th></tr>{rows}</table>",
+                    unsafe_allow_html=True)
+
+    # Today's pivot table
+    st.markdown("**Today's pivot (09:15–09:30)**")
+    if lv:
+        st.markdown("<table class='oc'>" + "".join(
+            f"<tr><td class='k'>{k}</td><td><b>{v:,.2f}</b></td></tr>" for k, v in lv.items()) + "</table>",
+            unsafe_allow_html=True)
+    else:
+        st.caption("Available after 09:30.")
+
+    st.markdown("**Log**")
+    st.code("\n".join(reversed(book["log"][-25:])) or "Nothing checked yet.", language=None)
+    st.download_button("Download log", "\n".join(book["log"]), "signal_log.txt", use_container_width=True)
+    st.caption("C1–C7 follow the checklist order. Target/SL are checked only at each refresh.")
+
+
 # ---------------------------------------------------------------- controls (outside the refreshing block)
 st.title("Live Desk")
+view = st.radio("View", ["Signals", "Full desk"], horizontal=True, label_visibility="collapsed")
 row1 = st.columns([1.1, 1.3, 0.9])      # Index | Expiry | Centre strike, side by side
 row2 = st.columns(2)                    # Refresh | Auto-refresh
 if row2[0].button("↻ Refresh", use_container_width=True):
     quotes.clear()
     chain.clear()
     st.session_state.get("_exp", {}).pop(st.session_state.get("und", "NIFTY"), None)
-auto = row2[1].toggle("Auto 10s", value=False)
+auto = row2[1].toggle("Auto 10s", value=True)
 und = row1[0].selectbox("Index", list(UNDS), key="und")
 try:
     exp_list = expiries(und)
@@ -531,7 +816,23 @@ def desk():
     except Exception as e:
         st.warning(f"Positions: {e}")
 
+P = dict(PARAMS)
+if view == "Signals":
+    with st.expander("Settings"):
+        for k, label, step in (("OI_PCT_MIN", "Min opposite OI increase %", 5.0), ("MAX_SELL_QTY", "Max sell quantity", 5000),
+                               ("SL_POINTS", "Stop loss (premium points)", 1.0), ("TARGET_POINTS", "Target (premium points)", 1.0),
+                               ("LOTS", "Lots", 1)):
+            P[k] = st.number_input(label, value=PARAMS[k], step=step)
+
+
+def signals():
+    try:
+        signal_panel(und, expiry, P)
+    except Exception as e:
+        st.warning(f"Signals: {e}")
+
+
 if not _cid():
     st.error("Add CLIENT_ID and ACCESS_TOKEN in the app's Secrets (see secrets.toml.example).")
 else:
-    st.fragment(run_every=10 if auto else None)(desk)()
+    st.fragment(run_every=10 if auto else None)(signals if view == "Signals" else desk)()
