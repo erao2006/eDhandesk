@@ -326,13 +326,13 @@ PARAMS = {
     "OI_PCT_MIN": 100.0,         # opposite-side OI increase vs previous day, %
     "MAX_SELL_QTY": 50000,       # contract's total pending sell quantity must be below this
     "BREADTH_READINGS": 3,       # top-10 weighted readings: their average is compared with the oldest
-    "GROUP_CANDLES": 6,          # 5-min candles per group
-    "TREND_CANDLE_INDEX": 2,     # 0 = 09:15 candle, 2 = 09:25 candle
-    "CONFIRM_CANDLE_INDEX": 3,   # 3 = 09:30 candle (closes 09:35)
-    "LAST_GROUP_END": "14:45",
+    "FIRST_CANDLE": "09:25",     # first evaluation candle (start time)
+    "LAST_CANDLE": "14:30",      # last evaluation candle (start time, closes 14:35)
+    "REF_BACK": 2,               # compare with the 2nd previous 5-min candle
+    "MAX_WICK": 5.0,             # CE: high - close, PE: close - low, in index points
     "STRIKE_STEPS": [0, 1, 2],   # ATM, then 1 and 2 strikes OTM (OI check and contract pick)
     "OI_OTM_OF": "Traded contract",  # whose OTM direction the OI check follows
-    "EVAL_WINDOW_MIN": 5,        # evaluate only this soon after the confirm candle closes
+    "EVAL_WINDOW_MIN": 5,        # evaluate only this soon after the candle closes
     "SL_POINTS": 20.0,
     "TARGET_POINTS": 40.0,
     "LOTS": 1,
@@ -356,12 +356,12 @@ def at(now, hhmm):
     return now.replace(hour=h, minute=m, second=0, microsecond=0)
 
 
-def groups(now, p):
-    t, out = at(now, "09:15"), []
-    step = timedelta(minutes=5 * p["GROUP_CANDLES"])
-    while t + step <= at(now, p["LAST_GROUP_END"]):
+def eval_times(now, p):
+    """Start times of every 5-minute candle to be evaluated today."""
+    t, out = at(now, p["FIRST_CANDLE"]), []
+    while t <= at(now, p["LAST_CANDLE"]):
         out.append(t)
-        t += step
+        t += timedelta(minutes=5)
     return out
 
 
@@ -372,16 +372,15 @@ def ema(values, n):
     return e
 
 
-def breadth_readings(start, p):
-    """Top-10 weighted % move at the close of the last BREADTH_READINGS candles up to the trend candle."""
-    key = (start, p["TREND_CANDLE_INDEX"], p["BREADTH_READINGS"])
+def breadth_readings(t, p):
+    """Top-10 weighted % move at the close of the last BREADTH_READINGS candles up to candle `t`."""
+    key = (t, p["BREADTH_READINGS"])
     if key in _book()["breadth"]:
         return _book()["breadth"][key]
     q = (quotes().get("data") or {}).get("NSE_EQ", {})
-    last = p["TREND_CANDLE_INDEX"]
-    stamps = [start + timedelta(minutes=5 * i) for i in range(last - p["BREADTH_READINGS"] + 1, last + 1)]
+    stamps = [t - timedelta(minutes=5 * i) for i in range(p["BREADTH_READINGS"] - 1, -1, -1)]
     sums, wsum = [0.0] * len(stamps), 0.0
-    day = start.strftime("%Y-%m-%d")
+    day = t.strftime("%Y-%m-%d")
     for sym, w in HEAVY.items():
         sid = NIFTY50[sym]
         pc = ((q.get(str(sid)) or {}).get("ohlc") or {}).get("close")
@@ -460,32 +459,34 @@ def pick_contract(und, expiry, side, p):
     return None, checked
 
 
-def check(cs, start, lv, und, expiry, p):
+def check(cs, t, lv, und, expiry, p):
     """Returns (verdict, {CE: [(label, passed, detail)], PE: [...]}) or None if candles are missing."""
     by_t = {x["t"]: x for x in cs}
-    need = [start + timedelta(minutes=5 * i) for i in (0, p["TREND_CANDLE_INDEX"], p["CONFIRM_CANDLE_INDEX"])]
-    if any(t not in by_t for t in need):
+    ref_t = t - timedelta(minutes=5 * p["REF_BACK"])
+    if t not in by_t or ref_t not in by_t:
         return None
-    first, trend, conf = (by_t[t] for t in need)
-    closes = [x["c"] for x in cs if x["t"] <= conf["t"]]
+    cur, ref = by_t[t], by_t[ref_t]
+    closes = [x["c"] for x in cs if x["t"] <= t]
     e9, e21, P = ema(closes, 9), ema(closes, 21), lv["Pivot"]
-    br = breadth_readings(start, p)
+    br = breadth_readings(t, p)
     # Signed comparison, so it also holds for negative readings: -0.40 is above -0.53
     avg, oldest = sum(br) / len(br), br[0]
     gap = round(avg - oldest, 6)
+    c = cur["c"]
     res = {}
     for side, s, opp in (("CE", 1, "pe"), ("PE", -1, "ce")):
         word = "above" if s > 0 else "below"
         edge, key = ("high", "h") if s > 0 else ("low", "l")
+        wick = round(s * (cur[key] - c), 2)
         oi_ok, oi_text = opposite_oi(und, expiry, side, p)
         res[side] = [
-            (f"{trend['t']:%H:%M} close {word} {first['t']:%H:%M} {edge}", s * (trend["c"] - first[key]) > 0, f"{trend['c']:,.1f} / {edge} {first[key]:,.1f}"),
-            (f"{trend['t']:%H:%M} close {word} pivot", s * (trend["c"] - P) > 0, f"P {P:,.1f}"),
+            (f"{t:%H:%M} close {word} {ref_t:%H:%M} {edge}, within {p['MAX_WICK']:g} of own {edge}",
+             s * (c - ref[key]) > 0 and wick <= p["MAX_WICK"],
+             f"{c:,.1f} / ref {ref[key]:,.1f}, gap {wick:.1f}"),
+            (f"{t:%H:%M} close {word} pivot", s * (c - P) > 0, f"{c:,.1f} / P {P:,.1f}"),
             (f"Top-10 3-reading avg {word} oldest", s * gap > 0, " → ".join(f"{v:+.2f}" for v in br) + f" (avg {avg:+.2f})"),
             (f"{opp.upper()} OI up over {p['OI_PCT_MIN']:.0f}% (ATM + 2 OTM)", oi_ok, oi_text),
-            (f"{conf['t']:%H:%M} close {word} {first['t']:%H:%M}", s * (conf["c"] - first["c"]) > 0, f"{conf['c']:,.1f}"),
-            (f"{conf['t']:%H:%M} close {word} EMA 9/21", s * (conf["c"] - e9) > 0 and s * (conf["c"] - e21) > 0, f"{e9:,.1f} / {e21:,.1f}"),
-            (f"{conf['t']:%H:%M} close {word} pivot", s * (conf["c"] - P) > 0, f"{conf['c']:,.1f}"),
+            (f"{t:%H:%M} close {word} EMA 9/21", s * (c - e9) > 0 and s * (c - e21) > 0, f"{e9:,.1f} / {e21:,.1f}"),
         ]
     verdict = next((k for k, v in res.items() if all(ok for _, ok, _ in v)), "SIDEWAYS")
     return verdict, res
@@ -506,7 +507,7 @@ def watch_open():
     o["now"] = ltp or o.get("now")
     hit = ltp and ("Target" if ltp >= o["target"] else "SL" if ltp <= o["sl"] else "")
     if hit:
-        log(f"{o['name']}: {hit} hit at {ltp:.2f}. New groups allowed.")
+        log(f"{o['name']}: {hit} hit at {ltp:.2f}. Checks resume.")
         _book()["open"] = None
 
 
@@ -529,23 +530,26 @@ def signal_panel(und, expiry, p):
         held = None
 
     with book["lock"]:
-        for start in groups(now, p):
-            key = (now.date(), und, start)
-            ready = start + timedelta(minutes=5 * (p["CONFIRM_CANDLE_INDEX"] + 1))
-            if key in book["done"] or now < ready:
+        window = timedelta(minutes=5 + p["EVAL_WINDOW_MIN"])
+        due = [t for t in eval_times(now, p) if now >= t + timedelta(minutes=5)]
+        missed = [t for t in due if (now.date(), und, t) not in book["done"] and now > t + window]
+        if missed:
+            for t in missed:
+                book["done"][(now.date(), und, t)] = ("MISSED", None)
+            log(f"{und}: {len(missed)} candle(s) not checked, {missed[0]:%H:%M} to {missed[-1]:%H:%M}")
+        for t in due:
+            key = (now.date(), und, t)
+            if key in book["done"]:
                 continue
-            name = f"{und} {start:%H:%M}"
-            if now > ready + timedelta(minutes=p["EVAL_WINDOW_MIN"]):
-                book["done"][key] = ("MISSED", None)
-                log(f"{name}: not checked (page was not running at {ready:%H:%M})")
-            elif held is None or not lv or not expiry:
+            name = f"{und} {t:%H:%M}"
+            if held is None or not lv or not expiry:
                 continue
             elif held or book["open"]:
                 book["done"][key] = ("BLOCKED", None)
                 log(f"{name}: skipped, a position is open")
             else:
                 try:
-                    out = check(cs, start, lv, und, expiry, p)
+                    out = check(cs, t, lv, und, expiry, p)
                     if not out:
                         continue
                     verdict, res = out
@@ -569,16 +573,16 @@ def signal_panel(und, expiry, p):
     # Status card
     o = book["open"]
     today = [(k[2], v) for k, v in book["done"].items() if k[0] == now.date() and k[1] == und]
-    upcoming = [g + timedelta(minutes=5 * (p["CONFIRM_CANDLE_INDEX"] + 1)) for g in groups(now, p)]
-    nxt = next((t for t in upcoming if t > now), None)
+    upcoming = [t + timedelta(minutes=5) for t in eval_times(now, p)]
+    nxt = next((x for x in upcoming if x > now), None)
     if o:
         head, colour = f"{o['side']} signal · {o['name']}", "#12805a" if o["side"] == "CE" else "#b83b38"
         sub = f"Entry {o['entry']:.2f} · Target {o['target']:.2f} · SL {o['sl']:.2f} · Now {o['now']:.2f}"
     elif held:
-        head, colour, sub = "Position open", "#8a6100", "New groups are paused until it closes"
+        head, colour, sub = "Position open", "#8a6100", "Checks are paused until it closes"
     else:
         head, colour = ("Watching" if nxt else "Done for today"), "#33415c"
-        sub = f"Next check {nxt:%H:%M}" if nxt else "No checks after the last group"
+        sub = f"Next check {nxt:%H:%M}" if nxt else "No checks after the last candle"
     st.markdown(f"<div style='background:{colour};color:#fff;border-radius:12px;padding:14px'>"
                 f"<b style='font-size:20px'>{head}</b><br>{sub}</div>", unsafe_allow_html=True)
     if o:
@@ -595,7 +599,7 @@ def signal_panel(und, expiry, p):
     checked = sorted((g, v) for g, v in today if v[1])
     if checked:
         g, (verdict, res) = checked[-1]
-        st.markdown(f"**{g:%H:%M} group: {verdict}**")
+        st.markdown(f"**{g:%H:%M} candle: {verdict}**")
         rows = "".join(
             f"<tr><td style='text-align:left;white-space:normal'>{ce[0].replace(' above ', ' above/below ').replace(' high', ' high/low').replace('PE OI', 'Opposite OI')}"
             f"<br><small>CE {ce[2]} · PE {pe[2]}</small></td><td>{'✅' if ce[1] else '❌'}</td><td>{'✅' if pe[1] else '❌'}</td></tr>"
@@ -615,7 +619,7 @@ def signal_panel(und, expiry, p):
     st.markdown("**Log**")
     st.code("\n".join(reversed(book["log"][-25:])) or "Nothing checked yet.", language=None)
     st.download_button("Download log", "\n".join(book["log"]), "signal_log.txt", use_container_width=True)
-    st.caption("C1–C7 follow the checklist order. Target/SL are checked only at each refresh.")
+    st.caption("C1–C5 follow the checklist order. Target/SL are checked only at each refresh.")
 
 
 # ---------------------------------------------------------------- controls (outside the refreshing block)
@@ -835,6 +839,7 @@ P = dict(PARAMS)
 if view == "Signals":
     with st.expander("Settings"):
         for k, label, step in (("OI_PCT_MIN", "Min opposite OI increase %", 5.0), ("MAX_SELL_QTY", "Max sell quantity", 5000),
+                               ("MAX_WICK", "Max gap, close to high/low (points)", 1.0),
                                ("SL_POINTS", "Stop loss (premium points)", 1.0), ("TARGET_POINTS", "Target (premium points)", 1.0),
                                ("LOTS", "Lots", 1)):
             P[k] = st.number_input(label, value=PARAMS[k], step=step)
