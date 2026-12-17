@@ -329,7 +329,6 @@ PARAMS = {
     "GROUP_CANDLES": 6,          # 5-min candles per group
     "TREND_CANDLE_INDEX": 2,     # 0 = 09:15 candle, 2 = 09:25 candle
     "CONFIRM_CANDLE_INDEX": 3,   # 3 = 09:30 candle (closes 09:35)
-    "PIVOT_CANDLES": 3,          # today's pivot from 09:15-09:30
     "LAST_GROUP_END": "14:45",
     "STRIKE_STEPS": [0, 1, 2],   # ATM, then 1 and 2 strikes OTM (OI check and contract pick)
     "OI_OTM_OF": "Traded contract",  # whose OTM direction the OI check follows
@@ -371,14 +370,6 @@ def ema(values, n):
     for v in values[1:]:
         e = v * k + e * (1 - k)
     return e
-
-
-def today_pivot(cs, now, p):
-    first = [x for x in cs if x["t"].date() == now.date()
-             and at(now, "09:15") <= x["t"] < at(now, "09:15") + timedelta(minutes=5 * p["PIVOT_CANDLES"])]
-    if len(first) < p["PIVOT_CANDLES"]:
-        return None
-    return pivots(max(x["h"] for x in first), min(x["l"] for x in first), first[-1]["c"])
 
 
 def breadth_readings(start, p):
@@ -485,9 +476,10 @@ def check(cs, start, lv, und, expiry, p):
     res = {}
     for side, s, opp in (("CE", 1, "pe"), ("PE", -1, "ce")):
         word = "above" if s > 0 else "below"
+        edge, key = ("high", "h") if s > 0 else ("low", "l")
         oi_ok, oi_text = opposite_oi(und, expiry, side, p)
         res[side] = [
-            (f"{trend['t']:%H:%M} close {word} {first['t']:%H:%M}", s * (trend["c"] - first["c"]) > 0, f"{trend['c']:,.1f} / {first['c']:,.1f}"),
+            (f"{trend['t']:%H:%M} close {word} {first['t']:%H:%M} {edge}", s * (trend["c"] - first[key]) > 0, f"{trend['c']:,.1f} / {edge} {first[key]:,.1f}"),
             (f"{trend['t']:%H:%M} close {word} pivot", s * (trend["c"] - P) > 0, f"P {P:,.1f}"),
             (f"Top-10 3-reading avg {word} oldest", s * gap > 0, " → ".join(f"{v:+.2f}" for v in br) + f" (avg {avg:+.2f})"),
             (f"{opp.upper()} OI up over {p['OI_PCT_MIN']:.0f}% (ATM + 2 OTM)", oi_ok, oi_text),
@@ -524,7 +516,11 @@ def signal_panel(und, expiry, p):
     cs, err = candles5(UNDS[und], now.strftime("%Y-%m-%d"))
     if err:
         st.warning(f"Candles: {err}")
-    lv = today_pivot(cs, now, p)
+    # Classic daily pivot from the previous trading day's High/Low/Close
+    pday, perr = prev_day(UNDS[und], now.strftime("%Y-%m-%d"))
+    if perr:
+        st.warning(f"Pivot: {perr}")
+    lv = pivots(pday["h"], pday["l"], pday["c"]) if pday else None
     try:
         held = open_positions()
         watch_open()
@@ -601,20 +597,20 @@ def signal_panel(und, expiry, p):
         g, (verdict, res) = checked[-1]
         st.markdown(f"**{g:%H:%M} group: {verdict}**")
         rows = "".join(
-            f"<tr><td style='text-align:left;white-space:normal'>{ce[0].replace(' above ', ' above/below ').replace('PE OI', 'Opposite OI')}"
+            f"<tr><td style='text-align:left;white-space:normal'>{ce[0].replace(' above ', ' above/below ').replace(' high', ' high/low').replace('PE OI', 'Opposite OI')}"
             f"<br><small>CE {ce[2]} · PE {pe[2]}</small></td><td>{'✅' if ce[1] else '❌'}</td><td>{'✅' if pe[1] else '❌'}</td></tr>"
             for ce, pe in zip(res["CE"], res["PE"]))
         st.markdown(f"<table class='oc'><tr><th style='text-align:left'>Condition</th><th>CE</th><th>PE</th></tr>{rows}</table>",
                     unsafe_allow_html=True)
 
     # Today's pivot table
-    st.markdown("**Today's pivot (09:15–09:30)**")
+    st.markdown("**Daily pivot" + (f" (from {pday['d']} H/L/C)" if pday else "") + "**")
     if lv:
         st.markdown("<table class='oc'>" + "".join(
             f"<tr><td class='k'>{k}</td><td><b>{v:,.2f}</b></td></tr>" for k, v in lv.items()) + "</table>",
             unsafe_allow_html=True)
     else:
-        st.caption("Available after 09:30.")
+        st.caption("Previous day's candle not available.")
 
     st.markdown("**Log**")
     st.code("\n".join(reversed(book["log"][-25:])) or "Nothing checked yet.", language=None)
