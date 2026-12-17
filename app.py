@@ -325,14 +325,14 @@ IST = timezone(timedelta(hours=5, minutes=30))
 PARAMS = {
     "OI_PCT_MIN": 100.0,         # opposite-side OI increase vs previous day, %
     "MAX_SELL_QTY": 50000,       # contract's total pending sell quantity must be below this
-    "BREADTH_READINGS": 3,       # rising/falling readings of the top-10 weighted move
+    "BREADTH_READINGS": 3,       # top-10 weighted readings: their average is compared with the oldest
     "GROUP_CANDLES": 6,          # 5-min candles per group
     "TREND_CANDLE_INDEX": 2,     # 0 = 09:15 candle, 2 = 09:25 candle
     "CONFIRM_CANDLE_INDEX": 3,   # 3 = 09:30 candle (closes 09:35)
     "PIVOT_CANDLES": 3,          # today's pivot from 09:15-09:30
     "LAST_GROUP_END": "14:45",
-    "ITM_STEPS": [1, 2, 3],      # ITM strikes tried, in this order
-    "OI_STRIKES_EACH_SIDE": 5,
+    "STRIKE_STEPS": [0, 1, 2],   # ATM, then 1 and 2 strikes OTM (OI check and contract pick)
+    "OI_OTM_OF": "Traded contract",  # whose OTM direction the OI check follows
     "EVAL_WINDOW_MIN": 5,        # evaluate only this soon after the confirm candle closes
     "SL_POINTS": 20.0,
     "TARGET_POINTS": 40.0,
@@ -418,35 +418,52 @@ def chain_view(und, expiry, p):
     if not ss:
         raise RuntimeError("No option chain returned")
     atm = min(range(len(ss)), key=lambda i: abs(ss[i] - spot))
-    n = p["OI_STRIKES_EACH_SIDE"]
-    pct = {}
-    for side in ("ce", "pe"):
-        legs = [oc[keys[s]].get(side) or {} for s in ss[max(0, atm - n): atm + n + 1]]
-        prev = sum(x.get("previous_oi") or 0 for x in legs)
-        pct[side] = (sum(x.get("oi") or 0 for x in legs) - prev) / prev * 100 if prev else 0.0
-    return oc, keys, ss, atm, pct
+    return oc, keys, ss, atm
+
+
+def otm_indexes(atm, side, p):
+    """Chain positions of ATM and the OTM strikes for CE (upwards) or PE (downwards)."""
+    d = 1 if side == "CE" else -1
+    return [atm + d * step for step in p["STRIKE_STEPS"]]
+
+
+def opposite_oi(und, expiry, side, p):
+    """OI change vs previous day, per strike, on the side opposite to the trade.
+    Returns (passed, detail). Every strike must be above OI_PCT_MIN."""
+    oc, keys, ss, atm = chain_view(und, expiry, p)
+    opp = "pe" if side == "CE" else "ce"
+    direction = side if p["OI_OTM_OF"] == "Traded contract" else opp.upper()
+    parts, passed = [], True
+    for i in otm_indexes(atm, direction, p):
+        leg = (oc[keys[ss[i]]].get(opp) or {}) if 0 <= i < len(ss) else {}
+        prev = leg.get("previous_oi") or 0
+        pct = ((leg.get("oi") or 0) - prev) / prev * 100 if prev else None
+        passed = passed and pct is not None and pct > p["OI_PCT_MIN"]
+        name = f"{int(ss[i])}" if 0 <= i < len(ss) else "?"
+        parts.append(f"{name} {pct:+.0f}%" if pct is not None else f"{name} n/a")
+    return passed, f"{opp.upper()} OI " + ", ".join(parts)
 
 
 def pick_contract(und, expiry, side, p):
-    """First ITM strike whose total sell quantity is under the limit. CE goes below ATM, PE above."""
-    oc, keys, ss, atm, _ = chain_view(und, expiry, p)
+    """First of ATM / OTM1 / OTM2 whose total sell (offer) quantity is under the limit."""
+    oc, keys, ss, atm = chain_view(und, expiry, p)
     seg = "BSE_FNO" if und == "SENSEX" else "NSE_FNO"
     cands = []
-    for step in p["ITM_STEPS"]:
-        i = atm - step if side == "CE" else atm + step
+    for i in otm_indexes(atm, side, p):
         if 0 <= i < len(ss):
             leg = oc[keys[ss[i]]].get(side.lower()) or {}
             if leg.get("security_id"):
                 cands.append((ss[i], int(leg["security_id"])))
     if not cands:
-        raise RuntimeError("Option chain has no security IDs for the ITM strikes")
+        raise RuntimeError("Option chain has no security IDs for the ATM/OTM strikes")
     q = (api("/marketfeed/quote", {seg: [c[1] for c in cands]}).get("data") or {}).get(seg, {})
     checked = []
     for strike, sid in cands:
         x = q.get(str(sid)) or {}
         sell, ltp = x.get("sell_quantity"), x.get("last_price")
         ok = sell is not None and ltp and sell < p["MAX_SELL_QTY"]
-        checked.append(f"{int(strike)} {side} sell {lakh(sell or 0)} {'✅' if ok else '❌'}")
+        shown = "n/a" if sell is None else lakh(sell)
+        checked.append(f"{int(strike)} {side} sell {shown} {'✅' if ok else '❌'}")
         if ok:
             return {"strike": int(strike), "side": side, "sid": sid, "seg": seg, "ltp": ltp}, checked
     return None, checked
@@ -462,16 +479,18 @@ def check(cs, start, lv, und, expiry, p):
     closes = [x["c"] for x in cs if x["t"] <= conf["t"]]
     e9, e21, P = ema(closes, 9), ema(closes, 21), lv["Pivot"]
     br = breadth_readings(start, p)
-    pct = chain_view(und, expiry, p)[4]
+    # Signed comparison, so it also holds for negative readings: -0.40 is above -0.53
+    avg, oldest = sum(br) / len(br), br[0]
+    gap = round(avg - oldest, 6)
     res = {}
     for side, s, opp in (("CE", 1, "pe"), ("PE", -1, "ce")):
         word = "above" if s > 0 else "below"
-        moving = all(s * (b - a) > 0 for a, b in zip(br, br[1:]))
+        oi_ok, oi_text = opposite_oi(und, expiry, side, p)
         res[side] = [
             (f"{trend['t']:%H:%M} close {word} {first['t']:%H:%M}", s * (trend["c"] - first["c"]) > 0, f"{trend['c']:,.1f} / {first['c']:,.1f}"),
             (f"{trend['t']:%H:%M} close {word} pivot", s * (trend["c"] - P) > 0, f"P {P:,.1f}"),
-            ("Top-10 " + ("rising" if s > 0 else "falling"), moving, " → ".join(f"{v:+.2f}" for v in br)),
-            (f"{opp.upper()} OI up over {p['OI_PCT_MIN']:.0f}%", pct[opp] > p["OI_PCT_MIN"], f"{pct[opp]:+.0f}%"),
+            (f"Top-10 3-reading avg {word} oldest", s * gap > 0, " → ".join(f"{v:+.2f}" for v in br) + f" (avg {avg:+.2f})"),
+            (f"{opp.upper()} OI up over {p['OI_PCT_MIN']:.0f}% (ATM + 2 OTM)", oi_ok, oi_text),
             (f"{conf['t']:%H:%M} close {word} {first['t']:%H:%M}", s * (conf["c"] - first["c"]) > 0, f"{conf['c']:,.1f}"),
             (f"{conf['t']:%H:%M} close {word} EMA 9/21", s * (conf["c"] - e9) > 0 and s * (conf["c"] - e21) > 0, f"{e9:,.1f} / {e21:,.1f}"),
             (f"{conf['t']:%H:%M} close {word} pivot", s * (conf["c"] - P) > 0, f"{conf['c']:,.1f}"),
@@ -582,7 +601,7 @@ def signal_panel(und, expiry, p):
         g, (verdict, res) = checked[-1]
         st.markdown(f"**{g:%H:%M} group: {verdict}**")
         rows = "".join(
-            f"<tr><td style='text-align:left;white-space:normal'>{ce[0].replace(' above ', ' above/below ').replace('rising', 'trend').replace('PE OI', 'Opposite OI')}"
+            f"<tr><td style='text-align:left;white-space:normal'>{ce[0].replace(' above ', ' above/below ').replace('PE OI', 'Opposite OI')}"
             f"<br><small>CE {ce[2]} · PE {pe[2]}</small></td><td>{'✅' if ce[1] else '❌'}</td><td>{'✅' if pe[1] else '❌'}</td></tr>"
             for ce, pe in zip(res["CE"], res["PE"]))
         st.markdown(f"<table class='oc'><tr><th style='text-align:left'>Condition</th><th>CE</th><th>PE</th></tr>{rows}</table>",
@@ -823,6 +842,9 @@ if view == "Signals":
                                ("SL_POINTS", "Stop loss (premium points)", 1.0), ("TARGET_POINTS", "Target (premium points)", 1.0),
                                ("LOTS", "Lots", 1)):
             P[k] = st.number_input(label, value=PARAMS[k], step=step)
+        P["OI_OTM_OF"] = st.selectbox("OI check: OTM direction of", ["Traded contract", "OI side"],
+                                      help="Traded contract: for a PE trade, CE OI at ATM and 2 strikes below. "
+                                           "OI side: CE OI at ATM and 2 strikes above.")
 
 
 def signals():
