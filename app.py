@@ -330,8 +330,9 @@ PARAMS = {
     "LAST_CANDLE": "14:30",      # last evaluation candle (start time, closes 14:35)
     "REF_BACK": 2,               # compare with the 2nd previous 5-min candle
     "MAX_WICK": 5.0,             # CE: high - close, PE: close - low, in index points
-    "STRIKE_STEPS": [0, 1, 2],   # ATM, then 1 and 2 strikes OTM (OI check and contract pick)
-    "OI_OTM_OF": "Traded contract",  # whose OTM direction the OI check follows
+    "STRIKE_STEPS": [0, 1, 2],   # ATM, then 1 and 2 strikes OTM (contract pick)
+    "OI_STEPS": [0, -1, -2],     # OI check: ATM, then 1 and 2 strikes ITM (negative = ITM)
+    "OI_OTM_OF": "Traded contract",  # whose OTM direction the OI check follows (ITM is the reverse)
     "EVAL_WINDOW_MIN": 5,        # evaluate only this soon after the candle closes
     "SL_POINTS": 20.0,
     "TARGET_POINTS": 40.0,
@@ -411,20 +412,21 @@ def chain_view(und, expiry, p):
     return oc, keys, ss, atm
 
 
-def otm_indexes(atm, side, p):
-    """Chain positions of ATM and the OTM strikes for CE (upwards) or PE (downwards)."""
+def otm_indexes(atm, side, p, steps=None):
+    """Chain positions of ATM and the OTM strikes for CE (upwards) or PE (downwards).
+    Negative steps give ITM strikes."""
     d = 1 if side == "CE" else -1
-    return [atm + d * step for step in p["STRIKE_STEPS"]]
+    return [atm + d * step for step in (p["STRIKE_STEPS"] if steps is None else steps)]
 
 
 def opposite_oi(und, expiry, side, p):
     """OI change vs previous day, per strike, on the side opposite to the trade.
-    Returns (passed, detail). Every strike must be above OI_PCT_MIN."""
+    Returns (passed, detail). Checks ATM + 2 ITM strikes; every one must be above OI_PCT_MIN."""
     oc, keys, ss, atm = chain_view(und, expiry, p)
     opp = "pe" if side == "CE" else "ce"
     direction = side if p["OI_OTM_OF"] == "Traded contract" else opp.upper()
     parts, passed = [], True
-    for i in otm_indexes(atm, direction, p):
+    for i in otm_indexes(atm, direction, p, p["OI_STEPS"]):
         leg = (oc[keys[ss[i]]].get(opp) or {}) if 0 <= i < len(ss) else {}
         prev = leg.get("previous_oi") or 0
         pct = ((leg.get("oi") or 0) - prev) / prev * 100 if prev else None
@@ -485,7 +487,7 @@ def check(cs, t, lv, und, expiry, p):
              f"{c:,.1f} / ref {ref[key]:,.1f}, gap {wick:.1f}"),
             (f"{t:%H:%M} close {word} pivot", s * (c - P) > 0, f"{c:,.1f} / P {P:,.1f}"),
             (f"Top-10 3-reading avg {word} oldest", s * gap > 0, " → ".join(f"{v:+.2f}" for v in br) + f" (avg {avg:+.2f})"),
-            (f"{opp.upper()} OI up over {p['OI_PCT_MIN']:.0f}% (ATM + 2 OTM)", oi_ok, oi_text),
+            (f"{opp.upper()} OI up over {p['OI_PCT_MIN']:.0f}% (ATM + 2 ITM)", oi_ok, oi_text),
             (f"{t:%H:%M} close {word} EMA 9/21", s * (c - e9) > 0 and s * (c - e21) > 0, f"{e9:,.1f} / {e21:,.1f}"),
         ]
     verdict = next((k for k, v in res.items() if all(ok for _, ok, _ in v)), "SIDEWAYS")
@@ -844,8 +846,8 @@ if view == "Signals":
                                ("LOTS", "Lots", 1)):
             P[k] = st.number_input(label, value=PARAMS[k], step=step)
         P["OI_OTM_OF"] = st.selectbox("OI check: OTM direction of", ["Traded contract", "OI side"],
-                                      help="Traded contract: for a PE trade, CE OI at ATM and 2 strikes below. "
-                                           "OI side: CE OI at ATM and 2 strikes above.")
+                                      help="Traded contract: for a PE trade, CE OI at ATM and 2 strikes above (ITM). "
+                                           "OI side: CE OI at ATM and 2 strikes below.")
 
 
 def signals():
