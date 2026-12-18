@@ -330,7 +330,8 @@ PARAMS = {
     "LAST_CANDLE": "14:30",      # last evaluation candle (start time, closes 14:35)
     "REF_BACK": 2,               # compare with the 2nd previous 5-min candle
     "MAX_WICK": 5.0,             # CE: high - close, PE: close - low, in index points
-    "STRIKE_STEPS": [0, 1, 2],   # ATM, then 1 and 2 strikes OTM (contract pick)
+    "STRIKE_STEPS_CE": [0, -1, -2],  # CE contract pick: ATM, then 1 and 2 strikes ITM (below spot)
+    "STRIKE_STEPS_PE": [0, -1, -2],  # PE contract pick: ATM, then 1 and 2 strikes ITM (above spot)
     "OI_STEPS": [0, -1, -2],     # OI check: ATM, then 1 and 2 strikes ITM (negative = ITM)
     "OI_OTM_OF": "Traded contract",  # whose OTM direction the OI check follows (ITM is the reverse)
     "EVAL_WINDOW_MIN": 5,        # evaluate only this soon after the candle closes
@@ -437,17 +438,19 @@ def opposite_oi(und, expiry, side, p):
 
 
 def pick_contract(und, expiry, side, p):
-    """First of ATM / OTM1 / OTM2 whose total sell (offer) quantity is under the limit."""
+    """CE: first of ATM / ITM1 / ITM2 (e.g. spot 25750 -> 25750, 25700, 25650).
+    PE: first of ATM / ITM1 / ITM2 (e.g. spot 25750 -> 25750, 25800, 25850). Picks the first whose total sell (offer) quantity is under the limit."""
     oc, keys, ss, atm = chain_view(und, expiry, p)
     seg = "BSE_FNO" if und == "SENSEX" else "NSE_FNO"
     cands = []
-    for i in otm_indexes(atm, side, p):
+    steps = p["STRIKE_STEPS_CE"] if side == "CE" else p["STRIKE_STEPS_PE"]
+    for i in otm_indexes(atm, side, p, steps):
         if 0 <= i < len(ss):
             leg = oc[keys[ss[i]]].get(side.lower()) or {}
             if leg.get("security_id"):
                 cands.append((ss[i], int(leg["security_id"])))
     if not cands:
-        raise RuntimeError("Option chain has no security IDs for the ATM/OTM strikes")
+        raise RuntimeError("Option chain has no security IDs for the candidate strikes")
     q = (api("/marketfeed/quote", {seg: [c[1] for c in cands]}).get("data") or {}).get(seg, {})
     checked = []
     for strike, sid in cands:
