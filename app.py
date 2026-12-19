@@ -3,9 +3,11 @@ import hashlib
 import hmac
 import json
 import struct
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse
 
 import requests
 import streamlit as st
@@ -168,14 +170,47 @@ def token(force=False, bad=None):
 
 
 # ---------------------------------------------------------------- API
-def api(path, body=None, _retry=True):
+# ---------------------------------------------------------------- real / paper flag and order proxy
+LIVE_TRADING = False   # <<< THE ONE FLAG. True = real orders, False = paper only.
+#                        A LIVE_TRADING key in Secrets (true/false) overrides this line.
+# Secrets for the static IP: PROXY_URL = "http://user:pass@[2001:db8::1234]:3128"   (IPv6 goes in [ ])
+#                            or "socks5h://user:pass@[2001:db8::1234]:1080"  (needs: pip install requests[socks])
+# Only order calls (place / cancel) use the proxy. Data, positions and funds calls go direct.
+
+
+def is_live():
+    v = st.secrets.get("LIVE_TRADING", LIVE_TRADING)
+    return v if isinstance(v, bool) else str(v).strip().lower() in ("1", "true", "yes", "on", "live")
+
+
+def proxy_url():
+    return str(st.secrets.get("PROXY_URL", "")).strip()
+
+
+def proxy_label():
+    u = proxy_url()
+    if not u:
+        return "direct, no proxy"
+    try:
+        h = urlparse(u)
+        host = f"[{h.hostname}]" if ":" in (h.hostname or "") else str(h.hostname)
+        return f"proxy {host}" + (f":{h.port}" if h.port else "")
+    except Exception:
+        return "proxy"
+
+
+def api(path, body=None, _retry=True, method=None, orders=False):
+    """`orders=True` sends the call through PROXY_URL (your whitelisted static IP)."""
     tok = token()
     headers = {"access-token": tok, "client-id": _cid(), "Accept": "application/json"}
-    if body is None:
-        r = requests.get(BASE + path, headers=headers, timeout=15)
-    else:
+    m = method or ("GET" if body is None else "POST")
+    if body is not None:
         headers["Content-Type"] = "application/json"
-        r = requests.post(BASE + path, headers=headers, json=body, timeout=15)
+    px = {"http": proxy_url(), "https": proxy_url()} if (orders and proxy_url()) else None
+    try:
+        r = requests.request(m, BASE + path, headers=headers, json=body, proxies=px, timeout=20 if orders else 15)
+    except requests.exceptions.ProxyError as e:
+        raise RuntimeError(f"Proxy unreachable ({proxy_label()}): {e}")
     try:
         j = r.json()
     except Exception:
@@ -184,8 +219,10 @@ def api(path, body=None, _retry=True):
     if failed:
         if _retry and (r.status_code == 401 or (isinstance(j, dict) and j.get("errorCode") in ("DH-901", "DH-902"))):
             token(force=True, bad=tok)
-            return api(path, body, _retry=False)
+            return api(path, body, _retry=False, method=method, orders=orders)
         msg = (isinstance(j, dict) and (j.get("errorMessage") or j.get("message"))) or f"Request failed ({r.status_code})"
+        if orders and re.search(r"\bIP\b", str(msg), re.I):
+            msg += " (check that the proxy's outgoing IP is the one whitelisted at Dhan)"
         raise RuntimeError(msg)
     return j
 
@@ -338,6 +375,18 @@ PARAMS = {
     "SL_POINTS": 20.0,
     "TARGET_POINTS": 40.0,
     "LOTS": 1,
+    "LOT_QTY": 0,                # 0 = use LOT_SIZE below; otherwise units per lot
+    # --- order execution (real orders only)
+    "ORDER_TYPE": "LIMIT",       # LIMIT or MARKET entry
+    "ENTRY_BUFFER": 0.0,         # LIMIT only: price = signal LTP + buffer (1 to 2 fills faster)
+    "PRODUCT_TYPE": "INTRADAY",  # INTRADAY or MARGIN
+    "TRAILING_JUMP": 0.0,        # Dhan super-order trailing stop jump, 0 = off
+    "ENTRY_TIMEOUT_SEC": 60,     # cancel an entry still unfilled after this many seconds, 0 = never
+    "ORDER_START": "09:20",      # real orders only inside this window
+    "ORDER_END": "15:00",
+    "MAX_LOTS": 5,               # refuse to send a real order above this many lots
+    "MAX_TRADES_PER_DAY": 0,     # real trades per day, 0 = no limit
+    "DAILY_LOSS_LIMIT": 0.0,     # Rs: no new real order once day P&L is this far below zero, 0 = off
 }
 LOT_SIZE = {"NIFTY": 65, "BANKNIFTY": 30, "SENSEX": 20, "FINNIFTY": 60, "MIDCPNIFTY": 120}  # verify with Dhan
 
@@ -345,7 +394,7 @@ LOT_SIZE = {"NIFTY": 65, "BANKNIFTY": 30, "SENSEX": 20, "FINNIFTY": 60, "MIDCPNI
 @st.cache_resource
 def _book():
     # Shared by all sessions; cleared when the app restarts
-    return {"done": {}, "log": [], "open": None, "breadth": {}, "lock": threading.Lock()}
+    return {"done": {}, "log": [], "open": None, "breadth": {}, "count": {}, "ppnl": {}, "lock": threading.Lock()}
 
 
 def log(msg):
@@ -497,23 +546,105 @@ def check(cs, t, lv, und, expiry, p):
     return verdict, res
 
 
+def tick(x):
+    return round(round(x / 0.05) * 0.05, 2)
+
+
+def day_pnl():
+    pos = api("/positions")
+    return sum((x.get("realizedProfit") or 0) + (x.get("unrealizedProfit") or 0)
+               for x in (pos if isinstance(pos, list) else []))
+
+
+def live_block(now, p):
+    """Reason a real order must not be sent right now, or '' if it may go."""
+    if now.weekday() >= 5:
+        return "weekend"
+    if not (at(now, p["ORDER_START"]) <= now <= at(now, p["ORDER_END"])):
+        return f"outside order window {p['ORDER_START']} to {p['ORDER_END']}"
+    if p["LOTS"] > p["MAX_LOTS"]:
+        return f"{p['LOTS']} lots is above MAX_LOTS {p['MAX_LOTS']}"
+    n = _book().setdefault("count", {}).get(now.date(), 0)
+    if p["MAX_TRADES_PER_DAY"] and n >= p["MAX_TRADES_PER_DAY"]:
+        return f"MAX_TRADES_PER_DAY {p['MAX_TRADES_PER_DAY']} reached"
+    if p["DAILY_LOSS_LIMIT"]:
+        pnl = day_pnl()
+        if pnl <= -p["DAILY_LOSS_LIMIT"]:
+            return f"day P&L {pnl:,.0f} is past the loss limit"
+    return ""
+
+
+def place_super_order(o, p, tag):
+    """BUY super order (entry + target + stop loss) through the proxy. Returns (order id, entry price sent)."""
+    price = 0 if p["ORDER_TYPE"] == "MARKET" else tick(o["entry"] + p["ENTRY_BUFFER"])
+    body = {"dhanClientId": _cid(), "correlationId": tag, "transactionType": "BUY",
+            "exchangeSegment": o["seg"], "productType": p["PRODUCT_TYPE"], "orderType": p["ORDER_TYPE"],
+            "securityId": str(o["sid"]), "quantity": int(o["qty"]), "price": price,
+            "targetPrice": tick(o["target"]), "stopLossPrice": tick(o["sl"]),
+            "trailingJump": p["TRAILING_JUMP"]}
+    j = api("/super/orders", body, orders=True)
+    oid = j.get("orderId") if isinstance(j, dict) else None
+    if not oid:
+        raise RuntimeError(f"No order id in reply: {j}")
+    return str(oid), price
+
+
+def order_status(oid):
+    j = api("/super/orders")
+    for x in (j if isinstance(j, list) else []):
+        if str(x.get("orderId")) == str(oid):
+            return str(x.get("orderStatus") or "").upper()
+    return ""
+
+
 def open_positions():
     pos = api("/positions")
     return [x for x in (pos if isinstance(pos, list) else [])
             if x.get("netQty") and "FNO" in str(x.get("exchangeSegment"))]
 
 
-def watch_open():
-    o = _book()["open"]
+def watch_live(o, p, held):
+    book = _book()
+    q = (api("/marketfeed/quote", {o["seg"]: [o["sid"]]}).get("data") or {}).get(o["seg"], {})
+    o["now"] = (q.get(str(o["sid"])) or {}).get("last_price") or o.get("now")
+    if not o.get("oid"):
+        return
+    age = time.time() - o["t0"]
+    stat = order_status(o["oid"])
+    o["status"] = stat or o.get("status", "")
+    if stat in ("REJECTED", "CANCELLED", "EXPIRED"):
+        log(f"{o['name']}: order {o['oid']} {stat}. Checks resume.")
+        book["open"] = None
+    elif stat == "CLOSED" or (stat and stat not in ("PENDING", "TRANSIT") and not held and age > 30):
+        log(f"{o['name']}: order {o['oid']} finished ({stat}). Checks resume.")
+        book["open"] = None
+    elif stat in ("PENDING", "TRANSIT") and p["ENTRY_TIMEOUT_SEC"] and age > p["ENTRY_TIMEOUT_SEC"] \
+            and not o.get("cancel_sent"):
+        o["cancel_sent"] = True
+        try:
+            api(f"/super/orders/{o['oid']}/ENTRY_LEG", method="DELETE", orders=True)
+            log(f"{o['name']}: entry not filled in {p['ENTRY_TIMEOUT_SEC']}s, cancel sent")
+        except Exception as e:
+            log(f"{o['name']}: CANCEL FAILED, {e}. Check Dhan order book.")
+
+
+def watch_open(p, held):
+    book = _book()
+    o = book["open"]
     if not o:
         return
+    if o.get("mode") == "LIVE":
+        return watch_live(o, p, held)
     q = (api("/marketfeed/quote", {o["seg"]: [o["sid"]]}).get("data") or {}).get(o["seg"], {})
     ltp = (q.get(str(o["sid"])) or {}).get("last_price")
     o["now"] = ltp or o.get("now")
     hit = ltp and ("Target" if ltp >= o["target"] else "SL" if ltp <= o["sl"] else "")
     if hit:
-        log(f"{o['name']}: {hit} hit at {ltp:.2f}. Checks resume.")
-        _book()["open"] = None
+        pl = (ltp - o["entry"]) * o["qty"]
+        day = datetime.now(IST).date()
+        book.setdefault("ppnl", {})[day] = book.setdefault("ppnl", {}).get(day, 0) + pl
+        log(f"{o['name']}: PAPER {hit} at {ltp:.2f}, P&L {pl:+,.0f}. Checks resume.")
+        book["open"] = None
 
 
 def signal_panel(und, expiry, p):
@@ -529,7 +660,7 @@ def signal_panel(und, expiry, p):
     lv = pivots(pday["h"], pday["l"], pday["c"]) if pday else None
     try:
         held = open_positions()
-        watch_open()
+        watch_open(p, held)
     except Exception as e:
         st.warning(f"Positions unknown, signals paused: {e}")
         held = None
@@ -563,9 +694,30 @@ def signal_panel(und, expiry, p):
                         log(f"{name}: " + " · ".join(checked))
                         if c:
                             e = c["ltp"]
-                            book["open"] = dict(c, name=f"{und} {c['strike']} {c['side']}", expiry=expiry, entry=e,
-                                                target=e + p["TARGET_POINTS"], sl=max(0.05, e - p["SL_POINTS"]),
-                                                qty=p["LOTS"] * LOT_SIZE[und], now=e)
+                            live = is_live()
+                            o = dict(c, name=f"{und} {c['strike']} {c['side']}", expiry=expiry, entry=e,
+                                     target=e + p["TARGET_POINTS"], sl=max(0.05, e - p["SL_POINTS"]),
+                                     qty=p["LOTS"] * (p["LOT_QTY"] or LOT_SIZE[und]), now=e,
+                                     mode="LIVE" if live else "PAPER", t0=time.time(), oid=None, status="")
+                            why = live_block(now, p) if live else ""
+                            if why:
+                                log(f"{name}: REAL ORDER BLOCKED, {why}")
+                                verdict += " (blocked)"
+                            elif live:
+                                try:
+                                    tag = f"LD{now:%y%m%d}{t:%H%M}{c['side']}"
+                                    o["oid"], sent = place_super_order(o, p, tag)
+                                    cnt = book.setdefault("count", {})
+                                    cnt[now.date()] = cnt.get(now.date(), 0) + 1
+                                    book["open"] = o
+                                    log(f"{name}: REAL super order {o['oid']} sent, BUY {o['qty']} {o['name']} "
+                                        f"{p['ORDER_TYPE']} {sent}, target {tick(o['target'])}, SL {tick(o['sl'])}")
+                                except Exception as ex:
+                                    log(f"{name}: REAL ORDER FAILED, {ex}. Check the Dhan order book before acting.")
+                                    verdict += " (order failed)"
+                            else:
+                                book["open"] = o
+                                log(f"{name}: PAPER trade opened, BUY {o['qty']} {o['name']} at {e:.2f}")
                         else:
                             verdict += " (no contract)"
                     book["done"][key] = (verdict, res)
@@ -575,14 +727,24 @@ def signal_panel(und, expiry, p):
                 except Exception as e:
                     st.warning(f"{name}: {e} (retrying)")
 
+    # Mode banner
+    live = is_live()
+    ppnl = book.setdefault("ppnl", {}).get(now.date(), 0)
+    st.markdown(
+        f"<div style='background:{'#b00020' if live else '#33415c'};color:#fff;border-radius:12px;padding:8px 14px;"
+        f"margin-bottom:8px'><b>{'🔴 LIVE: real orders' if live else '🟢 PAPER: no orders sent'}</b>"
+        f"<br><small>Orders via {proxy_label()}"
+        + ("" if live else f" · paper P&L today ₹ {ppnl:+,.0f}") + "</small></div>", unsafe_allow_html=True)
+
     # Status card
     o = book["open"]
     today = [(k[2], v) for k, v in book["done"].items() if k[0] == now.date() and k[1] == und]
     upcoming = [t + timedelta(minutes=5) for t in eval_times(now, p)]
     nxt = next((x for x in upcoming if x > now), None)
     if o:
-        head, colour = f"{o['side']} signal · {o['name']}", "#12805a" if o["side"] == "CE" else "#b83b38"
-        sub = f"Entry {o['entry']:.2f} · Target {o['target']:.2f} · SL {o['sl']:.2f} · Now {o['now']:.2f}"
+        head, colour = f"{o.get('mode', 'PAPER')} · {o['side']} · {o['name']}", "#12805a" if o["side"] == "CE" else "#b83b38"
+        sub = (f"Entry {o['entry']:.2f} · Target {o['target']:.2f} · SL {o['sl']:.2f} · Now {o['now']:.2f}"
+               + (f" · {o['status']}" if o.get("status") else ""))
     elif held:
         head, colour, sub = "Position open", "#8a6100", "Checks are paused until it closes"
     else:
@@ -591,11 +753,16 @@ def signal_panel(und, expiry, p):
     st.markdown(f"<div style='background:{colour};color:#fff;border-radius:12px;padding:14px'>"
                 f"<b style='font-size:20px'>{head}</b><br>{sub}</div>", unsafe_allow_html=True)
     if o:
-        st.caption("Order ticket: paste into Claude with the Dhan connector")
-        st.code(f"Place a Dhan super order: BUY {o['qty']} {o['name']} expiry {o['expiry']} "
+        live_o = o.get("mode") == "LIVE"
+        if live_o:
+            st.caption(f"Real super order {o.get('oid')}. Dhan handles the target and stop loss.")
+        else:
+            st.caption("Paper trade. Ticket below if you want to place it by hand in Claude.")
+        if not live_o:
+            st.code(f"Place a Dhan super order: BUY {o['qty']} {o['name']} expiry {o['expiry']} "
                 f"(securityId {o['sid']}, {o['seg']}), INTRADAY, LIMIT {o['entry']:.2f}, "
                 f"target {o['target']:.2f}, stop loss {o['sl']:.2f}. Check for open positions first.", language=None)
-        if st.button("I did not take this trade / clear", use_container_width=True):
+        if st.button("Forget this trade (does not cancel the order)" if live_o else "I did not take this trade / clear", use_container_width=True):
             log(f"{o['name']}: cleared by hand")
             book["open"] = None
             st.rerun()
@@ -841,16 +1008,70 @@ def desk():
         st.warning(f"Positions: {e}")
 
 P = dict(PARAMS)
+
+
+def _hhmm(label, key):
+    v = st.text_input(label, value=PARAMS[key]).strip()
+    return v if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", v) else PARAMS[key]
+
+
+def _ints(label, key, help=None):
+    raw = st.text_input(label, value=", ".join(map(str, PARAMS[key])), help=help)
+    try:
+        return [int(x) for x in raw.replace(" ", "").split(",") if x] or PARAMS[key]
+    except ValueError:
+        return PARAMS[key]
+
+
 if view == "Signals":
     with st.expander("Settings"):
-        for k, label, step in (("OI_PCT_MIN", "Min opposite OI increase %", 5.0), ("MAX_SELL_QTY", "Max sell quantity", 5000),
-                               ("MAX_WICK", "Max gap, close to high/low (points)", 1.0),
-                               ("SL_POINTS", "Stop loss (premium points)", 1.0), ("TARGET_POINTS", "Target (premium points)", 1.0),
-                               ("LOTS", "Lots", 1)):
-            P[k] = st.number_input(label, value=PARAMS[k], step=step)
+        st.caption(f"Mode: {'LIVE' if is_live() else 'PAPER'} (set LIVE_TRADING in Secrets) · Orders: {proxy_label()}")
+        st.markdown("**Candle rule (C1)**")
+        P["FIRST_CANDLE"] = _hhmm("First candle (HH:MM)", "FIRST_CANDLE")
+        P["LAST_CANDLE"] = _hhmm("Last candle (HH:MM)", "LAST_CANDLE")
+        P["REF_BACK"] = st.number_input("Compare with Nth previous candle", min_value=1, value=PARAMS["REF_BACK"], step=1)
+        P["MAX_WICK"] = st.number_input("Max gap, close to high/low (points)", min_value=0.0, value=PARAMS["MAX_WICK"], step=1.0)
+        P["EVAL_WINDOW_MIN"] = st.number_input("Check only within N min of candle close", min_value=1,
+                                               value=PARAMS["EVAL_WINDOW_MIN"], step=1)
+        st.markdown("**Breadth (C3)**")
+        P["BREADTH_READINGS"] = st.number_input("Top-10 readings (avg vs oldest)", min_value=2,
+                                                value=PARAMS["BREADTH_READINGS"], step=1)
+        st.markdown("**Opposite OI (C4)**")
+        P["OI_PCT_MIN"] = st.number_input("Min opposite OI increase %", min_value=0.0, value=PARAMS["OI_PCT_MIN"], step=5.0)
+        P["OI_STEPS"] = _ints("OI strikes (0 = ATM, negative = ITM)", "OI_STEPS")
         P["OI_OTM_OF"] = st.selectbox("OI check: OTM direction of", ["Traded contract", "OI side"],
                                       help="Traded contract: for a PE trade, CE OI at ATM and 2 strikes above (ITM). "
                                            "OI side: CE OI at ATM and 2 strikes below.")
+        st.markdown("**Contract selection**")
+        P["MAX_SELL_QTY"] = st.number_input("Max sell quantity", min_value=0, value=PARAMS["MAX_SELL_QTY"], step=5000)
+        P["STRIKE_STEPS_CE"] = _ints("CE strikes tried in order (0 = ATM, negative = ITM)", "STRIKE_STEPS_CE")
+        P["STRIKE_STEPS_PE"] = _ints("PE strikes tried in order (0 = ATM, negative = ITM)", "STRIKE_STEPS_PE")
+        st.markdown("**Size and exits**")
+        P["LOTS"] = st.number_input("Lots", min_value=1, value=PARAMS["LOTS"], step=1)
+        P["LOT_QTY"] = st.number_input(f"Units per lot ({und})", min_value=1, value=LOT_SIZE[und], step=1)
+        P["TARGET_POINTS"] = st.number_input("Target (premium points)", min_value=0.0, value=PARAMS["TARGET_POINTS"], step=1.0)
+        P["SL_POINTS"] = st.number_input("Stop loss (premium points)", min_value=0.0, value=PARAMS["SL_POINTS"], step=1.0)
+        P["TRAILING_JUMP"] = st.number_input("Trailing jump (0 = off)", min_value=0.0, value=PARAMS["TRAILING_JUMP"], step=1.0)
+        st.markdown("**Real orders**")
+        P["ORDER_TYPE"] = st.selectbox("Entry order type", ["LIMIT", "MARKET"])
+        P["ENTRY_BUFFER"] = st.number_input("Limit buffer above LTP (points)", min_value=0.0, value=PARAMS["ENTRY_BUFFER"], step=0.5)
+        P["PRODUCT_TYPE"] = st.selectbox("Product", ["INTRADAY", "MARGIN"])
+        P["ENTRY_TIMEOUT_SEC"] = st.number_input("Cancel unfilled entry after (sec, 0 = never)", min_value=0,
+                                                 value=PARAMS["ENTRY_TIMEOUT_SEC"], step=15)
+        P["ORDER_START"] = _hhmm("Real orders from (HH:MM)", "ORDER_START")
+        P["ORDER_END"] = _hhmm("Real orders until (HH:MM)", "ORDER_END")
+        P["MAX_LOTS"] = st.number_input("Max lots per real order", min_value=1, value=PARAMS["MAX_LOTS"], step=1)
+        P["MAX_TRADES_PER_DAY"] = st.number_input("Max real trades per day (0 = no limit)", min_value=0,
+                                                  value=PARAMS["MAX_TRADES_PER_DAY"], step=1)
+        P["DAILY_LOSS_LIMIT"] = st.number_input("Daily loss limit ₹ (0 = off)", min_value=0.0,
+                                                value=PARAMS["DAILY_LOSS_LIMIT"], step=500.0)
+        if st.button("Test proxy (show outgoing IP)"):
+            px = {"http": proxy_url(), "https": proxy_url()} if proxy_url() else None
+            try:
+                st.code(requests.get("https://api64.ipify.org", proxies=px, timeout=10).text, language=None)
+                st.caption("This must be the IP whitelisted at Dhan.")
+            except Exception as ex:
+                st.warning(f"Proxy test failed: {ex}")
 
 
 def signals():
